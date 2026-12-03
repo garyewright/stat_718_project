@@ -1,0 +1,479 @@
+import numpy as np
+from itertools import product
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+np.random.seed(314)
+torch.manual_seed(314)
+
+N=800 #students
+J=14 #items
+K=3 #latent skills
+
+Q=np.array([[1,0,0],[0,1,0],[0,0,1],[1,1,0],[0,1,1],[1,0,1],[1,1,1],[1,0,0],[0,1,0],[0,0,1],[1,1,0],[0,1,1],[1,0,1],[1,1,1]])
+g=np.full(J,0.2)
+s=np.full(J,0.1)
+
+alpha1=np.random.binomial(1,0.5,size=N)
+alpha2=np.random.binomial(1,np.where(alpha1==1,0.8,0.2)) #conditional alpha2
+alpha3=np.random.binomial(1,0.5,size=N)
+true_alpha=np.column_stack((alpha1,alpha2,alpha3))
+
+#simulating observed responses
+eta=((true_alpha[:,None,:]==1) | (Q[None,:,:]==0)).all(axis=2).astype(int) #ideal responses
+prob_correct=g[None,:]+(1-s[None,:]-g[None,:])*eta
+X=np.random.binomial(1,prob_correct)
+X_t=torch.tensor(X,dtype=torch.float32)
+all_alpha=np.array(list(product([0,1],repeat=K))) #all possible mastery profiles
+
+#functions for calculations
+def dina_loglik(x,profiles,Q,g,s): #dina log-likelihood calculation
+    etas=((profiles[:,None,:]==1) | (Q[None,:,:]==0)).all(axis=2)
+    prb_correct=g[None,:]+(1-s[None,:]-g[None,:])*etas
+    log_prob=(x[None,:]*np.log(prb_correct)+(1-x[None, :])*np.log(1-prb_correct))
+    return log_prob.sum(axis=1)
+
+def profile_prior(profiles,pi):
+    prior_calc=np.prod(np.where(profiles==1, pi[None,:], 1-pi[None,:]),axis=1)
+    return prior_calc
+
+def posterior_exact(x,profiles,Q,g,s,pi):
+    loglik=dina_loglik(x,profiles,Q,g,s)
+    prior=profile_prior(profiles,pi)
+    log_unnormalized=loglik+np.log(prior)
+    weights=np.exp(log_unnormalized-np.max(log_unnormalized)) #numerically stable normalization
+    return weights/weights.sum()
+
+def elbo_calc(q, log_lik, log_prior, log_q):
+    return (q*(log_lik+log_prior[None,:]-log_q)).sum(dim=1)
+
+def calc_prior_probs(prior_logits, all_alpha):
+    pi=torch.sigmoid(prior_logits)
+    mastery_probs=torch.where(all_alpha == 1,pi.unsqueeze(0),1-pi.unsqueeze(0))
+    prior_probs=mastery_probs.prod(dim=1)
+    return prior_probs
+
+#fixed prior
+fixed_prior=profile_prior(all_alpha,np.array([0.5,0.5,0.5])) #prior on latent classes
+log_fixed_prior=torch.tensor(np.log(fixed_prior),dtype=torch.float32)
+log_lik=torch.tensor(np.vstack([dina_loglik(x,all_alpha,Q,g,s) for x in X]),dtype=torch.float32) #gives log likelihood of seeing data under each class
+
+nbr_epoch=1000
+learn_rate=0.01
+elbo_hist_fixed=[]
+profile_acc_hist_fixed=[]
+
+model=nn.Sequential(nn.Linear(J, 16), nn.ReLU(), nn.Linear(16, len(all_alpha)), nn.LogSoftmax(dim=1)) 
+optimizer=torch.optim.Adam(model.parameters(), lr=learn_rate)
+
+for epoch in range(nbr_epoch):
+    loss_hist=[]
+    optimizer.zero_grad() #zeros out gradient calculations
+    log_q=model(X_t)
+    q=log_q.exp()
+    student_elbo=elbo_calc(q, log_lik, log_fixed_prior, log_q) #calculate ELBO for each student
+    avg_elbo=student_elbo.mean()
+    loss=-avg_elbo
+    loss_hist.append(loss)
+    loss.backward() #back prop
+    optimizer.step() #gradient step via ADAM
+    elbo_hist_fixed.append(avg_elbo.item())
+
+    with torch.no_grad(): #evaluate q
+        logits=model(X_t)
+        q=torch.softmax(logits, dim=1)
+        est_profiles=all_alpha[q.argmax(dim=1).numpy()]
+        correct_profiles=np.all(est_profiles == true_alpha,axis=1)
+        profile_acc=correct_profiles.mean()
+        profile_acc_hist_fixed.append(profile_acc)
+
+#learned (non-flow) prior
+prior_logits=torch.nn.Parameter(torch.zeros(K)) #prior on latent classes (trainable parameter)
+all_alpha2=torch.tensor(all_alpha,dtype=torch.float32)
+
+learn_rate_prior=0.01
+elbo_hist_lrnd=[]
+profile_acc_hist_lrnd=[]
+prior_probs_hist=[]
+pi_hist=[]
+
+model=nn.Sequential(nn.Linear(J, 16), nn.ReLU(), nn.Linear(16, len(all_alpha)), nn.LogSoftmax(dim=1)) 
+optimizer_mod=torch.optim.Adam(model.parameters(), lr=learn_rate)
+optimizer_pri=torch.optim.Adam([prior_logits], lr=learn_rate_prior)
+
+for epoch in range(nbr_epoch):
+    optimizer_mod.zero_grad() #zeros out gradient calculations
+    optimizer_pri.zero_grad() 
+    log_q=model(X_t)
+    q=log_q.exp()
+    log_lrnd_prior=torch.log(calc_prior_probs(prior_logits, all_alpha2)) #calc prior log probabilities on each latent class
+    student_elbo=elbo_calc(q, log_lik, log_lrnd_prior, log_q) #calculate ELBO for each student
+    avg_elbo=student_elbo.mean()
+    loss=-avg_elbo
+    loss.backward() #back prop
+    optimizer_mod.step() #gradient step via ADAM
+    optimizer_pri.step() #gradient step via ADAM
+    elbo_hist_lrnd.append(avg_elbo.item())
+
+    with torch.no_grad(): #evaluate q
+        log_q=model(X_t)
+        q=log_q.exp()
+        est_profiles=all_alpha[q.argmax(dim=1).numpy()]
+        correct_profiles=np.all(est_profiles == true_alpha,axis=1)
+        profile_acc=correct_profiles.mean()
+        profile_acc_hist_lrnd.append(profile_acc)
+        #save learned prior probabilities
+        current_pi=torch.sigmoid(prior_logits)
+        prior_probs=calc_prior_probs(prior_logits, all_alpha2)
+        pi_hist.append(current_pi.numpy().copy())
+        prior_probs_hist.append(prior_probs.detach().numpy().copy())
+
+#functions to help with learned flow prior
+def calc_base_probs(logits, all_alpha):
+    rho=torch.sigmoid(logits) #create probabilities
+    profiles=torch.tensor(all_alpha,dtype=torch.float32)
+    mastery_probs=torch.where(profiles==1,rho.unsqueeze(0),1-rho.unsqueeze(0)) #rho if attribute=1, 1-rho if attribute=0
+    profile_probs=mastery_probs.prod(dim=1) #base probs are independent, so multiply them
+    return profile_probs
+
+def straight_through(shift_logits, temperature):
+    soft_probs=torch.softmax(shift_logits/temperature, dim=1) #smooth probs for backwards pass
+    hard_indices=shift_logits.argmax(dim=1) #hard one hot decision for forward pass
+    hard_values=torch.nn.functional.one_hot(hard_indices, num_classes=2).float()
+    st=hard_values-soft_probs.detach()+soft_probs #straight-through estimator
+    return st[:,1]
+
+def flow_forward(all_alpha, shift_logits2, shift_logits3, temperature): #added temperature to see if it helps the fluctuations
+    #set up z and use straight through function
+    z=torch.tensor(all_alpha,dtype=torch.float32)
+    shift_st2=straight_through(shift_logits2, temperature)
+    shift_st3=straight_through(shift_logits3, temperature)
+    #evaluate a and b
+    a1=z[:,0]
+    b2=shift_st2[a1.long()]
+    a2=z[:,1]+b2-(2*z[:,1]*b2) #algebraic identity: x XOR y = x+y-2xy (this is differentiable)
+    b3=shift_st3[(2*a1+a2.detach()).long()] #need to consider 4 possibilities: 00, 01, 10, 11
+    a3=z[:,2]+b3-(2*z[:,2]*b3)
+    #combine transformed attributes into profiles
+    a=torch.stack([a1,a2,a3],dim=1)
+    return a
+
+def calc_flow_probs(base_probs, transform_a, all_alpha):
+    a_profiles=torch.tensor(all_alpha,dtype=torch.float32)
+    match=torch.where(a_profiles.unsqueeze(0)==1,transform_a.unsqueeze(1),1-transform_a.unsqueeze(1)) #compare transformed profiles to all possible
+    match_probs=match.prod(dim=2) #mult across attributes
+    flow_probs=(base_probs.unsqueeze(1)*match_probs).sum(dim=0) #move base prob to transformed profile
+    return flow_probs
+
+#learned flow prior
+log_lik=torch.tensor(np.vstack([dina_loglik(x,all_alpha,Q,g,s) for x in X]),dtype=torch.float32) #gives log likelihood of seeing data under each class
+
+base_logits=nn.Parameter(torch.zeros(K))
+shift_logits2=nn.Parameter(torch.zeros(2,2)) #two parameters conditional on a1, trainable by NN
+shift_logits3=nn.Parameter(torch.zeros(4,2)) #four parameters condition on a1 and a2, trainable by NN
+
+nbr_epoch=1000
+learn_rate=0.01
+learn_rate_prior_flow=0.01
+temperature=0.005
+elbo_hist_lrnd_flow=[]
+profile_acc_hist_lrnd_flow=[]
+prior_probs_hist_flow=[]
+
+shift2_softmax_hist=[]
+shift3_softmax_hist=[]
+shift3_grad_hist = []
+
+model=nn.Sequential(nn.Linear(J, 16), nn.ReLU(), nn.Linear(16, len(all_alpha)), nn.LogSoftmax(dim=1)) 
+optimizer_mod=torch.optim.Adam(model.parameters(), lr=learn_rate)
+optimizer_flow=torch.optim.Adam([base_logits,shift_logits2,shift_logits3],lr=learn_rate_prior_flow) #lr can be tuned
+
+for epoch in range(nbr_epoch):
+    optimizer_mod.zero_grad() #zeros out gradient calculations
+    optimizer_flow.zero_grad()
+    log_q=model(X_t)
+    q=log_q.exp()
+    base_probs=calc_base_probs(base_logits,all_alpha)
+    transformed_a=flow_forward(all_alpha,shift_logits2,shift_logits3,temperature)
+    flow_probs=calc_flow_probs(base_probs,transformed_a,all_alpha)
+    log_flow_prior=torch.log(flow_probs.clamp(min=1e-10)) #safeguard against -inf values
+    student_elbo=elbo_calc(q, log_lik, log_flow_prior, log_q) #calculate ELBO for each student
+    avg_elbo=student_elbo.mean()
+    loss=-avg_elbo
+    loss.backward()
+
+    shift3_grad_hist.append(
+    shift_logits3.grad.detach().norm(dim=1).cpu().numpy().copy()
+    )
+    
+    optimizer_mod.step() #gradient step via ADAM
+    optimizer_flow.step()
+    elbo_hist_lrnd_flow.append(avg_elbo.item())
+
+    with torch.no_grad(): #evaluate q
+        log_q=model(X_t)
+        q=log_q.exp()
+        est_profiles=all_alpha[q.argmax(dim=1).numpy()]
+        correct_profiles=np.all(est_profiles == true_alpha,axis=1)
+        profile_acc=correct_profiles.mean()
+        profile_acc_hist_lrnd_flow.append(profile_acc)
+        #save learned prior probabilities
+        base_probs=calc_base_probs(base_logits,all_alpha)
+        transformed_a=flow_forward(all_alpha,shift_logits2,shift_logits3,temperature)
+        flow_probs=calc_flow_probs(base_probs,transformed_a,all_alpha)
+        flow_marginals=flow_probs @ torch.tensor(all_alpha, dtype=torch.float32) #calculate marginal mastery probabilities after the flow
+        prior_probs_hist_flow.append(flow_marginals.detach().numpy().copy())
+        # Save Skill 2 conditional shift probabilities
+        shift2_probs = torch.softmax(shift_logits2/temperature, dim=1)
+        shift2_softmax_hist.append(shift2_probs.numpy().copy())
+        # Save Skill 3 conditional shift probabilities
+        shift3_probs = torch.softmax(shift_logits3/temperature, dim=1)
+        shift3_softmax_hist.append(shift3_probs.numpy().copy())
+
+#visualizations and estimations
+#shift parameter vis
+shift2_array = np.array(shift2_softmax_hist)
+
+fig, axes = plt.subplots(2, 1, figsize=(10, 7))
+
+conditions = ["Condition 0", "Condition 1"]
+
+for k in range(2):
+    axes[k].plot(
+        shift2_array[:, k, 0],
+        label="Shift = 0"
+    )
+
+    axes[k].plot(
+        shift2_array[:, k, 1],
+        label="Shift = 1"
+    )
+
+    axes[k].set_title(f"Attribute 2: {conditions[k]}")
+    axes[k].set_ylabel("Softmax probability")
+    axes[k].set_ylim(0, 1)
+    axes[k].axhline(0.5, linestyle="--", color="black")
+    axes[k].legend()
+    axes[k].grid(True)
+
+axes[-1].set_xlabel("Epoch")
+plt.tight_layout()
+plt.savefig("probability_conv.pdf", format="pdf", bbox_inches="tight")
+plt.show()
+
+#ELBO and prof accuracy histories for all 3 models
+plt.figure(figsize=(10, 6))
+
+plt.plot(elbo_hist_fixed, label="Fixed Prior")
+plt.plot(elbo_hist_lrnd, label="Learned Prior")
+plt.plot(elbo_hist_lrnd_flow, label="Learned Flow Prior")
+
+plt.xlabel("Epoch")
+plt.ylabel("Average ELBO")
+plt.title("ELBO Comparison Across Models")
+
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig("elbo_comparison.pdf", format="pdf", bbox_inches="tight")
+plt.show()
+
+plt.figure(figsize=(10, 6))
+
+plt.plot(profile_acc_hist_fixed, label="Fixed Prior")
+plt.plot(profile_acc_hist_lrnd, label="Learned Prior")
+plt.plot(profile_acc_hist_lrnd_flow, label="Learned Flow Prior")
+
+plt.xlabel("Epoch")
+plt.ylabel("Profile Accuracy")
+plt.title("Profile Accuracy Comparison Across Models")
+
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.savefig("profile_accuracy_comparison.pdf", format="pdf", bbox_inches="tight")
+plt.show()
+
+#est marginal/conditional probabilities
+#est probs from fixed prior
+profile_probs = fixed_prior
+
+# Marginal probabilities: P(A1=1), P(A2=1), P(A3=1)
+estimated_marginal_probs = profile_probs @ all_alpha
+
+# Conditional probabilities: P(A2=1 | A1=0) and P(A2=1 | A1=1)
+estimated_a2_cond = np.array([
+    profile_probs[all_alpha[:, 0] == a1] @
+    all_alpha[all_alpha[:, 0] == a1, 1]
+    / profile_probs[all_alpha[:, 0] == a1].sum()
+    for a1 in [0, 1]
+])
+
+# Conditional probabilities: P(A3=1 | A1, A2)
+estimated_a3_cond = np.array([
+    profile_probs[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2)
+    ] @
+    all_alpha[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2), 2
+    ]
+    / profile_probs[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2)
+    ].sum()
+    for a1 in [0, 1]
+    for a2 in [0, 1]
+])
+
+# Print results
+print("ESTIMATED MARGINAL PROBABILITIES")
+print("P(A1=1), P(A2=1), P(A3=1):")
+print(estimated_marginal_probs)
+
+print("\nESTIMATED CONDITIONAL PROBABILITIES")
+print("P(A2=1 | A1=0), P(A2=1 | A1=1):")
+print(estimated_a2_cond)
+
+print("\nP(A3=1 | A1,A2):")
+print("Conditions: (0,0), (0,1), (1,0), (1,1)")
+print(estimated_a3_cond)
+
+#learned prior conditional probs
+with torch.no_grad():
+    # Get final learned prior probabilities
+    final_prior_probs = calc_prior_probs(prior_logits, all_alpha2)
+    profile_probs = final_prior_probs.cpu().numpy()
+
+# Marginal probabilities: P(A1=1), P(A2=1), P(A3=1)
+estimated_marginal_probs = profile_probs @ all_alpha
+
+# Conditional probabilities: P(A2=1 | A1=0) and P(A2=1 | A1=1)
+estimated_a2_cond = np.array([
+    profile_probs[all_alpha[:, 0] == a1] @
+    all_alpha[all_alpha[:, 0] == a1, 1]
+    / profile_probs[all_alpha[:, 0] == a1].sum()
+    for a1 in [0, 1]
+])
+
+# Conditional probabilities:
+# P(A3=1 | A1=0, A2=0), etc.
+estimated_a3_cond = np.array([
+    profile_probs[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2)
+    ] @
+    all_alpha[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2), 2
+    ]
+    / profile_probs[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2)
+    ].sum()
+    for a1 in [0, 1]
+    for a2 in [0, 1]
+])
+
+# Print results
+print("ESTIMATED MARGINAL PROBABILITIES")
+print("P(A1=1), P(A2=1), P(A3=1):")
+print(estimated_marginal_probs)
+
+print("\nESTIMATED CONDITIONAL PROBABILITIES")
+print("P(A2=1 | A1=0), P(A2=1 | A1=1):")
+print(estimated_a2_cond)
+
+print("\nP(A3=1 | A1,A2):")
+print("Conditions: (0,0), (0,1), (1,0), (1,1)")
+print(estimated_a3_cond)
+
+# learned flow conditional probabilities
+# Marginal probabilities
+true_marginal_probs = true_alpha.mean(axis=0)
+
+# Conditional probabilities for Attribute 2
+true_a2_cond = np.array([
+    true_alpha[true_alpha[:, 0] == a1, 1].mean()
+    for a1 in [0, 1]
+])
+
+# Conditional probabilities for Attribute 3
+true_a3_cond = np.array([
+    true_alpha[
+        (true_alpha[:, 0] == a1) &
+        (true_alpha[:, 1] == a2), 2
+    ].mean()
+    for a1 in [0, 1]
+    for a2 in [0, 1]
+])
+
+##estimated values
+profile_probs = flow_probs.detach().numpy()
+
+# Marginal probabilities
+estimated_marginal_probs = profile_probs @ all_alpha
+
+# Conditional probabilities for Attribute 2
+estimated_a2_cond = np.array([
+    profile_probs[all_alpha[:, 0] == a1] @
+    all_alpha[all_alpha[:, 0] == a1, 1]
+    / profile_probs[all_alpha[:, 0] == a1].sum()
+    for a1 in [0, 1]
+])
+
+# Conditional probabilities for Attribute 3
+estimated_a3_cond = np.array([
+    profile_probs[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2)
+    ] @
+    all_alpha[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2), 2
+    ]
+    / profile_probs[
+        (all_alpha[:, 0] == a1) &
+        (all_alpha[:, 1] == a2)
+    ].sum()
+    for a1 in [0, 1]
+    for a2 in [0, 1]
+])
+
+print("\nTRUE MARGINAL PROBABILITIES")
+for k in range(3):
+    print(f"P(A{k+1} = 1) = {true_marginal_probs[k]:.4f}")
+
+print("\nTRUE CONDITIONAL PROBABILITIES")
+for i, a1 in enumerate([0, 1]):
+    print(f"P(A2 = 1 | A1 = {a1}) = {true_a2_cond[i]:.4f}")
+
+index = 0
+for a1 in [0, 1]:
+    for a2 in [0, 1]:
+        print(
+            f"P(A3 = 1 | A1 = {a1}, A2 = {a2}) "
+            f"= {true_a3_cond[index]:.4f}"
+        )
+        index += 1
+
+print("\nESTIMATED MARGINAL PROBABILITIES")
+for k in range(3):
+    print(f"P(A{k+1} = 1) = {estimated_marginal_probs[k]:.4f}")
+
+print("\nESTIMATED CONDITIONAL PROBABILITIES")
+for i, a1 in enumerate([0, 1]):
+    print(f"P(A2 = 1 | A1 = {a1}) = {estimated_a2_cond[i]:.4f}")
+
+index = 0
+for a1 in [0, 1]:
+    for a2 in [0, 1]:
+        print(
+            f"P(A3 = 1 | A1 = {a1}, A2 = {a2}) "
+            f"= {estimated_a3_cond[index]:.4f}"
+        )
+        index += 1
