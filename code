@@ -172,8 +172,8 @@ def calc_flow_probs(base_probs, transform_a, all_alpha):
 log_lik=torch.tensor(np.vstack([dina_loglik(x,all_alpha,Q,g,s) for x in X]),dtype=torch.float32) #gives log likelihood of seeing data under each class
 
 base_logits=nn.Parameter(torch.zeros(K))
-shift_logits2=nn.Parameter(torch.zeros(2,2)) #two parameters conditional on a1, trainable by NN
-shift_logits3=nn.Parameter(torch.zeros(4,2)) #four parameters condition on a1 and a2, trainable by NN
+shift_logits2=nn.Parameter(torch.zeros(2,2)) #2x2 matrix of parameters conditional on a1
+shift_logits3=nn.Parameter(torch.zeros(4,2)) #4x2 matrix of parameters conditional on a1 and a2
 
 nbr_epoch=1000
 learn_rate=0.01
